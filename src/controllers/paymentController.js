@@ -2,9 +2,17 @@ const mongoose = require("mongoose");
 const Order = require("../models/Order");
 const Payment = require("../models/Payment");
 const {
-    createPineLabsOrder,
-    verifyPineLabsWebhookSignature
-} = require("../services/pinelabsService");
+    createEasebuzzOrder,
+    verifyEasebuzzResponse
+} = require("../services/easebuzzService");
+
+const clientUrl = () => process.env.CLIENT_URL || "http://localhost:5173";
+
+const responseAmountInPaise = (amount) => {
+    const rupees = Number(amount);
+    if (!Number.isFinite(rupees) || rupees <= 0) return null;
+    return Math.round(rupees * 100);
+};
 
 const allowedPaymentTransitions = {
     created: ["pending", "failed"],
@@ -152,24 +160,18 @@ const createPayment = async (req, res) => {
             createdAt: -1
         });
 
-        if (existingPayment) {
+        if (existingPayment?.status === "paid") {
             return res.status(200).json({
                 success: true,
                 message: "Existing payment found",
-                payment: existingPayment,
-                pineLabsOrder: {
-                    id: existingPayment.providerOrderId,
-                    amount: existingPayment.amountInPaise,
-                    currency: existingPayment.currency,
-                    status: existingPayment.status
-                }
+                payment: existingPayment
             });
         }
 
-        const pineLabsOrder = await createPineLabsOrder({
+        const txnid = `afc${order._id}${Date.now().toString(36)}`;
+        const easebuzzOrder = await createEasebuzzOrder({
             amountInPaise: order.totalAmountInPaise,
-            currency: "INR",
-            receipt: `order_${order._id}`,
+            receipt: txnid,
             customer: {
                 name: order.shippingAddress?.fullName || req.user.name,
                 email: order.shippingAddress?.email || req.user.email,
@@ -177,21 +179,27 @@ const createPayment = async (req, res) => {
             }
         });
 
-        const payment = await Payment.create({
-            order: order._id,
-            user: req.user._id,
-            amountInPaise: order.totalAmountInPaise,
-            currency: "INR",
-            provider: "pinelabs",
-            providerOrderId: pineLabsOrder.id || pineLabsOrder.order_id,
-            status: "created"
-        });
+        const payment = existingPayment
+            ? await Payment.findByIdAndUpdate(
+                existingPayment._id,
+                { providerOrderId: easebuzzOrder.txnid, failureReason: undefined },
+                { new: true }
+            )
+            : await Payment.create({
+                order: order._id,
+                user: req.user._id,
+                amountInPaise: order.totalAmountInPaise,
+                currency: "INR",
+                provider: "easebuzz",
+                providerOrderId: easebuzzOrder.txnid,
+                status: "created"
+            });
 
-        return res.status(201).json({
+        return res.status(existingPayment ? 200 : 201).json({
             success: true,
-            message: "Payment created successfully with Pine Labs",
+            message: "Payment created successfully with Easebuzz",
             payment,
-            pineLabsOrder
+            easebuzzOrder
         });
 
     } catch (error) {
@@ -231,19 +239,73 @@ const getPaymentById = async (req, res) => {
     }
 };
 
+const settleEasebuzzResponse = async (gatewayResponse) => {
+    if (!verifyEasebuzzResponse(gatewayResponse)) {
+        return { statusCode: 400, body: { success: false, message: "Payment response could not be verified" } };
+    }
+
+    const payment = await Payment.findOne({ providerOrderId: gatewayResponse.txnid });
+    if (!payment) {
+        return { statusCode: 404, body: { success: false, message: "Payment record not found for this Easebuzz transaction" } };
+    }
+
+    const order = await Order.findById(payment.order);
+    if (!order) {
+        return { statusCode: 404, body: { success: false, message: "Order linked to payment not found" } };
+    }
+
+    const paidAmount = responseAmountInPaise(gatewayResponse.amount);
+    if (paidAmount !== payment.amountInPaise || paidAmount !== order.totalAmountInPaise) {
+        if (payment.status === "created" || payment.status === "pending") {
+            await markPaymentFailed(payment._id, "Amount mismatch during verification");
+        }
+        return { statusCode: 400, body: { success: false, message: "Payment amount does not match order amount" } };
+    }
+
+    if (String(gatewayResponse.status).toLowerCase() !== "success") {
+        if (payment.status === "created" || payment.status === "pending") {
+            await markPaymentFailed(payment._id, gatewayResponse.error_Message || gatewayResponse.error || "Payment was not completed");
+        }
+        return { statusCode: 400, body: { success: false, message: "Payment was not completed", orderId: String(order._id) } };
+    }
+
+    if (payment.status !== "paid") {
+        if (payment.status === "created") {
+            await markPaymentPending(payment._id);
+        }
+        await markPaymentPaid(payment._id, {
+            providerPaymentId: gatewayResponse.easepayid || gatewayResponse.txnid
+        });
+        if (order.status === "pending") {
+            order.status = "confirmed";
+            await order.save();
+        }
+    }
+
+    const settled = await Payment.findById(payment._id);
+    const settledOrder = await Order.findById(order._id);
+    return {
+        statusCode: 200,
+        body: {
+            success: true,
+            message: "Payment verified and order confirmed successfully with Easebuzz",
+            order: settledOrder,
+            payment: settled,
+            orderId: String(order._id)
+        }
+    };
+};
+
 const verifyPayment = async (req, res) => {
     try {
-        const { orderId, pineLabsPaymentId, pineLabsOrderId } = req.body;
+        const { orderId, easebuzzResponse } = req.body;
 
-        if (!orderId || !pineLabsOrderId) {
+        if (!orderId || !easebuzzResponse?.txnid || !easebuzzResponse?.hash) {
             return res.status(400).json({
                 success: false,
                 message: "Missing required payment verification parameters"
             });
         }
-
-        const effectiveOrderId = pineLabsOrderId;
-        const effectivePaymentId = pineLabsPaymentId || `pay_pl_${Date.now()}`;
 
         const order = await Order.findOne({
             _id: orderId,
@@ -257,66 +319,15 @@ const verifyPayment = async (req, res) => {
             });
         }
 
-        const payment = await Payment.findOne({
-            order: order._id,
-            providerOrderId: effectiveOrderId
-        });
-
-        if (!payment) {
-            return res.status(404).json({
-                success: false,
-                message: "Payment record not found for this Pine Labs order"
-            });
-        }
-
-        if (payment.status === "paid") {
-            return res.status(200).json({
-                success: true,
-                message: "Payment already verified and paid",
-                order,
-                payment
-            });
-        }
-
-        // Verify amount
-        if (payment.amountInPaise !== order.totalAmountInPaise) {
-            await markPaymentFailed(payment._id, "Amount mismatch during verification");
+        const result = await settleEasebuzzResponse(easebuzzResponse);
+        if (result.body.order && String(result.body.order._id) !== String(order._id)) {
             return res.status(400).json({
                 success: false,
-                message: "Payment amount does not match order amount"
+                message: "Payment does not belong to this order"
             });
         }
 
-        // Mark payment paid & order confirmed/paid atomically
-        const session = await mongoose.startSession();
-        try {
-            session.startTransaction();
-
-            payment.status = "paid";
-            payment.providerPaymentId = effectivePaymentId;
-            await payment.save({ session });
-
-            order.paymentStatus = "paid";
-            if (order.status === "pending") {
-                order.status = "confirmed";
-            }
-            await order.save({ session });
-
-            await session.commitTransaction();
-        } catch (txErr) {
-            await session.abortTransaction();
-            throw txErr;
-        } finally {
-            session.endSession();
-        }
-
-        return res.status(200).json({
-            success: true,
-            message: "Payment verified and order confirmed successfully with Pine Labs",
-            order,
-            payment
-        });
-
+        return res.status(result.statusCode).json(result.body);
     } catch (error) {
         console.error("Verify payment error:", error);
         return res.status(500).json({
@@ -326,45 +337,17 @@ const verifyPayment = async (req, res) => {
     }
 };
 
-const handleWebhook = async (req, res) => {
+const handleCallback = async (req, res) => {
     try {
-        const signature = req.headers["x-pinelabs-signature"] || req.headers["x-signature"];
-        const rawBody = req.body;
-
-        if (signature && !verifyPineLabsWebhookSignature({ rawBody, signature })) {
-            return res.status(400).json({ success: false, message: "Invalid webhook signature" });
-        }
-
-        const event = req.body.event || req.body.status;
-        const paymentEntity = req.body.payload?.payment?.entity || req.body;
-
-        if ((event === "TRANSACTION_SUCCESS" || event === "PAYMENT_SUCCESS" || paymentEntity.status === "SUCCESS") && paymentEntity) {
-            const providerOrderId = paymentEntity.order_id || paymentEntity.merchant_order_id;
-            const providerPaymentId = paymentEntity.payment_id || paymentEntity.id;
-
-            if (providerOrderId) {
-                const payment = await Payment.findOne({ providerOrderId });
-                if (payment && payment.status !== "paid") {
-                    payment.status = "paid";
-                    if (providerPaymentId) payment.providerPaymentId = providerPaymentId;
-                    await payment.save();
-
-                    const order = await Order.findById(payment.order);
-                    if (order) {
-                        order.paymentStatus = "paid";
-                        if (order.status === "pending") {
-                            order.status = "confirmed";
-                        }
-                        await order.save();
-                    }
-                }
-            }
-        }
-
-        return res.status(200).json({ status: "ok" });
+        const result = await settleEasebuzzResponse(req.body || {});
+        const params = new URLSearchParams({
+            orderId: result.body.orderId || "",
+            payment: result.body.success ? "success" : "failed"
+        });
+        return res.redirect(303, `${clientUrl()}/checkout?${params.toString()}`);
     } catch (error) {
-        console.error("Webhook error:", error);
-        return res.status(500).json({ success: false, message: "Webhook handler error" });
+        console.error("Easebuzz callback error:", error);
+        return res.redirect(303, `${clientUrl()}/checkout?payment=failed`);
     }
 };
 
@@ -372,7 +355,7 @@ module.exports = {
     createPayment,
     getPaymentById,
     verifyPayment,
-    handleWebhook,
+    handleCallback,
     markPaymentPending,
     markPaymentPaid,
     markPaymentFailed,

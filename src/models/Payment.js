@@ -38,9 +38,7 @@ const paymentSchema = new mongoose.Schema(
             type: String,
             required: true,
             enum: [
-                "pinelabs",
-                "razorpay",
-                "stripe",
+                "easebuzz",
                 "manual"
             ]
         },

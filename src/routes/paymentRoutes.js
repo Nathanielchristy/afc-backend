@@ -4,7 +4,7 @@ const {
     createPayment,
     getPaymentById,
     verifyPayment,
-    handleWebhook
+    handleCallback
 } = require("../controllers/paymentController");
 
 const { protect, authorize } = require("../middleware/authMiddleware");
@@ -31,8 +31,9 @@ router.post(
 );
 
 router.post(
-    "/webhook",
-    handleWebhook
+    "/easebuzz/callback",
+    express.urlencoded({ extended: false, limit: "20kb" }),
+    handleCallback
 );
 
 router.get(

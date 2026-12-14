@@ -3,6 +3,8 @@ const assert = require("node:assert/strict");
 const path = require("path");
 
 const upload = require("../src/middleware/uploadMiddleware");
+const { optimizeImageBuffer } = require("../src/services/imageOptimizationService");
+const sharp = require("sharp");
 const { productCreateSchema, productUpdateSchema } = require("../src/validators/productValidator");
 
 describe("Product Image Upload & Validation Security Suite", () => {
@@ -93,7 +95,31 @@ describe("Product Image Upload & Validation Security Suite", () => {
         });
     });
 
-    describe("2. Product Validator Schema with Upload Paths and URLs", () => {
+    describe("2. Sharp Image Optimization", () => {
+        it("should create a quality-80 WebP image capped at 800px and a 400px thumbnail", async () => {
+            const input = await sharp({
+                create: {
+                    width: 1600,
+                    height: 1000,
+                    channels: 3,
+                    background: { r: 220, g: 40, b: 40 }
+                }
+            }).png().toBuffer();
+
+            const result = await optimizeImageBuffer(input);
+            const imageMetadata = await sharp(result.imageBuffer).metadata();
+            const thumbnailMetadata = await sharp(result.thumbnailBuffer).metadata();
+
+            assert.equal(imageMetadata.format, "webp");
+            assert.ok(imageMetadata.width <= 800);
+            assert.ok(imageMetadata.height <= 800);
+            assert.equal(thumbnailMetadata.format, "webp");
+            assert.equal(thumbnailMetadata.width, 400);
+            assert.equal(thumbnailMetadata.height, 400);
+        });
+    });
+
+    describe("3. Product Validator Schema with Upload Paths and URLs", () => {
         it("should accept local uploaded image path (/uploads/...)", () => {
             const result = productCreateSchema.safeParse({
                 body: {

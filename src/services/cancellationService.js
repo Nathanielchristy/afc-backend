@@ -4,7 +4,7 @@ const Order = require("../models/new/Order");
 const Product = require("../models/Product");
 const Payment = require("../models/Payment");
 const AuditLog = require("../models/AuditLog");
-const { createPineLabsRefund } = require("./pinelabsService");
+const { createEasebuzzRefund } = require("./easebuzzService");
 
 /**
  * Customer cancellation is allowed only before the kitchen starts work.
@@ -65,7 +65,7 @@ const decideEligibility = ({ order, actor, overrideReason }) => {
  * supplied amounts are never consulted.
  *
  * - Unpaid orders (cash on delivery / payment never captured): no refund.
- * - A captured Pine Labs payment is refunded through the provider. Until the
+ * - A captured Easebuzz payment is refunded through the provider. Until the
  *   provider confirms it, the refund stays pending and is never reported as
  *   completed.
  * - Any other captured payment has no automated refund path and is flagged
@@ -94,7 +94,7 @@ const resolveRefund = async ({ order, session }) => {
         };
     }
 
-    if (payment.provider !== "pinelabs" || !payment.providerPaymentId) {
+    if (payment.provider !== "easebuzz" || !payment.providerPaymentId) {
         return {
             refundStatus: REFUND_PENDING_REVIEW,
             orderPaymentStatus: order.paymentStatus,
@@ -104,16 +104,18 @@ const resolveRefund = async ({ order, session }) => {
     }
 
     try {
-        const refund = await createPineLabsRefund({
-            providerPaymentId: payment.providerPaymentId,
+        const refund = await createEasebuzzRefund({
+            providerPaymentId: payment.providerOrderId,
             amountInPaise: payment.amountInPaise,
-            receipt: `refund_${order._id}`
+            receipt: `refund_${order._id}`,
+            phone: order.shippingAddress?.phone,
+            email: order.shippingAddress?.email
         });
 
         payment.status = "refunded";
         payment.refund = {
             amountInPaise: payment.amountInPaise,
-            providerRefundId: refund.id,
+            providerRefundId: refund.refund_id || refund.request_id || refund.easebuzz_id,
             status: "processed",
             processedAt: new Date()
         };

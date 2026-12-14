@@ -1,10 +1,11 @@
 const express = require("express");
 const { protect, authorize } = require("../middleware/authMiddleware");
 const upload = require("../middleware/uploadMiddleware");
-const Product = require("../models/Product");
 const AuditLog = require("../models/AuditLog");
+const { optimizeImageBuffer } = require("../services/imageOptimizationService");
 const path = require("path");
-const fs = require("fs");
+const fs = require("fs/promises");
+const crypto = require("crypto");
 
 const router = express.Router();
 
@@ -23,8 +24,24 @@ router.post(
                 });
             }
 
-            // Generate relative URL path for the uploaded image
-            const imageUrl = `/uploads/${req.file.filename}`;
+            const uploadDir = path.join(__dirname, "../../public/uploads");
+            const uniqueSuffix = crypto.randomBytes(16).toString("hex");
+            const optimizedFilename = `product-${uniqueSuffix}.webp`;
+            const thumbnailFilename = `product-${uniqueSuffix}-thumb.webp`;
+            const optimizedPath = path.join(uploadDir, optimizedFilename);
+            const thumbnailPath = path.join(uploadDir, thumbnailFilename);
+
+            const { imageBuffer, thumbnailBuffer, imageInfo, thumbnailInfo } =
+                await optimizeImageBuffer(req.file.buffer);
+
+            await fs.mkdir(uploadDir, { recursive: true });
+            await Promise.all([
+                fs.writeFile(optimizedPath, imageBuffer),
+                fs.writeFile(thumbnailPath, thumbnailBuffer)
+            ]);
+
+            const imageUrl = `/uploads/${optimizedFilename}`;
+            const thumbnailUrl = `/uploads/${thumbnailFilename}`;
 
             // Log upload audit
             await AuditLog.create({
@@ -32,15 +49,24 @@ router.post(
                 actorEmail: req.user.email,
                 action: "PRODUCT_IMAGE_UPLOAD",
                 targetModel: "Product",
-                targetRecord: req.file.filename,
-                details: { filename: req.file.filename, size: req.file.size },
+                targetRecord: optimizedFilename,
+                details: {
+                    filename: optimizedFilename,
+                    thumbnailFilename,
+                    originalSize: req.file.size,
+                    optimizedSize: imageBuffer.length,
+                    thumbnailSize: thumbnailBuffer.length,
+                    dimensions: `${imageInfo.width}x${imageInfo.height}`,
+                    thumbnailDimensions: `${thumbnailInfo.width}x${thumbnailInfo.height}`
+                },
                 ipAddress: req.ip
             }).catch(() => {});
 
             return res.status(200).json({
                 success: true,
-                message: "Image uploaded successfully",
-                imageUrl
+                message: "Image uploaded and optimized successfully",
+                imageUrl,
+                thumbnailUrl
             });
         } catch (error) {
             console.error("Image upload error:", error);
@@ -68,11 +94,15 @@ router.delete(
             }
 
             const filename = path.basename(imageUrl);
-            const filePath = path.join(__dirname, "../public/uploads", filename);
+            const uploadDir = path.join(__dirname, "../../public/uploads");
+            const filePath = path.join(uploadDir, filename);
+            const thumbnailPath = path.join(
+                uploadDir,
+                `${path.basename(filename, path.extname(filename))}-thumb.webp`
+            );
 
-            if (fs.existsSync(filePath)) {
-                fs.unlinkSync(filePath);
-            }
+            await fs.rm(filePath, { force: true });
+            await fs.rm(thumbnailPath, { force: true });
 
             return res.status(200).json({
                 success: true,

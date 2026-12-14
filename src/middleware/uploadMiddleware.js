@@ -1,19 +1,9 @@
 const multer = require("multer");
 const path = require("path");
-const crypto = require("crypto");
 
-// Configure storage: save to public/uploads or uploads/products
-const storage = multer.diskStorage({
-    destination: (req, file, cb) => {
-        const uploadDir = path.join(__dirname, "../../public/uploads");
-        cb(null, uploadDir);
-    },
-    filename: (req, file, cb) => {
-        const uniqueSuffix = crypto.randomBytes(16).toString("hex");
-        const ext = path.extname(file.originalname).toLowerCase();
-        cb(null, `product-${uniqueSuffix}${ext}`);
-    }
-});
+// Keep uploads in memory until Sharp has produced the optimized image and thumbnail.
+// This prevents the original JPEG/PNG from being written as the product asset.
+const storage = multer.memoryStorage();
 
 // File filter: strict validation for raster formats (JPEG, PNG, WebP)
 const fileFilter = (req, file, cb) => {
